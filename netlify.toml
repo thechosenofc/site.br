@@ -1,0 +1,59 @@
+[build]
+  command = "npm run build"
+  publish = "dist"
+
+[functions]
+  directory = "netlify/functions"
+  node_bundler = "esbuild"
+
+[build.environment]
+  NODE_VERSION = "22"
+
+[dev]
+  command = "npm run dev"
+  framework = "vite"
+  targetPort = 5173
+  port = 8888
+  autoLaunch = false
+
+# Rotas da API: explícitas e ANTES do fallback da SPA, para nunca caírem no index.html.
+[[redirects]]
+  from = "/api/applications/finalize"
+  to = "/.netlify/functions/applications-finalize"
+  status = 200
+  force = true
+
+[[redirects]]
+  from = "/api/applications"
+  to = "/.netlify/functions/applications-create"
+  status = 200
+  force = true
+
+# SPA: qualquer outra rota que não seja arquivo estático cai no index.html.
+[[redirects]]
+  from = "/*"
+  to = "/index.html"
+  status = 200
+
+[[headers]]
+  for = "/*"
+  [headers.values]
+    X-Content-Type-Options = "nosniff"
+    X-Frame-Options = "DENY"
+    Referrer-Policy = "no-referrer"
+    Permissions-Policy = "camera=(self), microphone=(), geolocation=()"
+    Strict-Transport-Security = "max-age=63072000; includeSubDomains"
+    Content-Security-Policy = "default-src 'self'; script-src 'self' https://challenges.cloudflare.com; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https://*.supabase.co; font-src 'self' data:; connect-src 'self' https://*.supabase.co; frame-src https://challenges.cloudflare.com; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'"
+
+# Rotas sensíveis: nunca em cache, nunca indexadas.
+[[headers]]
+  for = "/revisar/*"
+  [headers.values]
+    Cache-Control = "no-store"
+    X-Robots-Tag = "noindex, nofollow, noarchive"
+
+[[headers]]
+  for = "/api/*"
+  [headers.values]
+    Cache-Control = "no-store"
+    X-Robots-Tag = "noindex, nofollow, noarchive"
