@@ -26,12 +26,14 @@ async function functionAcls(): Promise<FnAcl[]> {
 }
 
 const EXPECTED_FUNCTIONS = [
-  'audit_log_block_changes', 'confirm_file_upload', 'create_application', 'decide_application',
-  'finalize_application', 'next_protocol', 'rate_limit_hit', 'review_pin_failed', 'review_pin_locked_until',
+  'audit_log_block_changes', 'claim_admin_notification', 'complete_admin_notification', 'confirm_file_upload',
+  'create_application', 'decide_application', 'finalize_application',
+  'list_unnotified_applications', 'next_protocol', 'rate_limit_hit', 'review_pin_failed',
+  'review_pin_locked_until',
 ];
 
 describe('permissões de EXECUTE (todas as migrations aplicadas)', () => {
-  it('inventário: as 9 funções esperadas existem (e nenhuma outra)', async () => {
+  it('inventário: as 12 funções esperadas existem (e nenhuma outra)', async () => {
     expect((await functionAcls()).map((f) => f.name)).toEqual(EXPECTED_FUNCTIONS);
   });
 
@@ -46,12 +48,24 @@ describe('permissões de EXECUTE (todas as migrations aplicadas)', () => {
   it('as SECURITY DEFINER só são executáveis por service_role (e pelo dono)', async () => {
     const definers = (await functionAcls()).filter((f) => f.secdef);
     expect(definers.map((f) => f.name)).toEqual([
-      'confirm_file_upload', 'create_application', 'decide_application', 'finalize_application',
-      'next_protocol', 'rate_limit_hit', 'review_pin_failed', 'review_pin_locked_until',
+      'claim_admin_notification', 'complete_admin_notification', 'confirm_file_upload', 'create_application',
+      'decide_application', 'finalize_application', 'list_unnotified_applications', 'next_protocol', 'rate_limit_hit', 'review_pin_failed', 'review_pin_locked_until',
     ]);
     for (const f of definers) {
       expect({ fn: f.name, grantees: f.grantees.filter((g) => g !== 'postgres').sort() })
         .toEqual({ fn: f.name, grantees: ['service_role'] });
+    }
+  });
+
+  it('o schema ops (uso interno e recuperação manual) é inacessível aos papéis da API, mesmo reaplicando a 0003', async () => {
+    await pg.exec(readFileSync(join(__dirname, '..', 'supabase', 'migrations', '0003_security.sql'), 'utf8'));
+    for (const role of ['anon', 'authenticated', 'service_role']) {
+      await pg.exec(`set role ${role}`);
+      try {
+        for (const sql of [`select ops.requeue_admin_notification('00000000-0000-4000-8000-000000000000')`, 'select ops.expire_stale_notifications(1)']) {
+          await expect(pg.query(sql), `${role} → ${sql}`).rejects.toThrow(/permission denied/);
+        }
+      } finally { await pg.exec('reset role'); }
     }
   });
 
@@ -75,6 +89,9 @@ describe('permissões de EXECUTE (todas as migrations aplicadas)', () => {
   it('anon e authenticated não conseguem executar NENHUMA função do schema', async () => {
     const calls: Record<string, string> = {
       audit_log_block_changes: '', // função de trigger: não é chamável diretamente
+      claim_admin_notification: `select claim_admin_notification('00000000-0000-4000-8000-000000000000', 60)`,
+      complete_admin_notification: `select complete_admin_notification('00000000-0000-4000-8000-000000000000', 1, true)`,
+      list_unnotified_applications: `select list_unnotified_applications(1, 1, 1, 1)`,
       confirm_file_upload: `select confirm_file_upload('00000000-0000-4000-8000-000000000000', 'photo_front', 1)`,
       create_application: `select create_application('{}'::jsonb, 'h', '[]'::jsonb)`,
       decide_application: `select decide_application('x', 'approved', null, null, null)`,
@@ -112,7 +129,7 @@ describe('consultas de verificação do guia (docs/SUPABASE.md)', () => {
 
   it('a consulta de SECURITY DEFINER lista apenas postgres e service_role', async () => {
     const rows = (await pg.query<{ proname: string; executam: string[] }>(definers!)).rows;
-    expect(rows).toHaveLength(8);
+    expect(rows).toHaveLength(11);
     for (const r of rows) expect({ fn: r.proname, who: [...r.executam].sort() }).toEqual({ fn: r.proname, who: ['postgres', 'service_role'] });
   });
 });

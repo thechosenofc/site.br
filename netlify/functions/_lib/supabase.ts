@@ -3,7 +3,8 @@ import type { FileKind } from '../../../shared/constants';
 import type { CreateApplicationData } from '../../../shared/schema';
 import { formatProtocol } from '../../../shared/code';
 import type { Env } from './env';
-import type { DecideOutcome, Db, Deps, FinalizeInfo, FinalizeOutcome, PhoneDuplicates, ReviewContext, StatusInfo, Storage } from './types';
+import { DbError } from './errors';
+import type { ClaimOutcome, DecideOutcome, Db, Deps, FinalizeInfo, FinalizeOutcome, PhoneDuplicates, ReviewContext, StatusInfo, Storage } from './types';
 
 export const BUCKET = 'applications-private';
 
@@ -21,8 +22,9 @@ export function createSupabaseDeps(
     ...(fetchImpl ? { global: { fetch: fetchImpl } } : {}),
   });
 
-  const fail = (op: string, error: { message?: string } | null): never => {
-    throw new Error(`supabase:${op}: ${error?.message ?? 'erro'}`);
+  const fail = (op: string, error: { message?: string; code?: string } | null, status?: number): never => {
+    const code = error?.code || (status === undefined ? 'unknown' : status === 0 ? 'network' : `http_${status}`);
+    throw new DbError(op, error?.message ?? 'erro', code);
   };
 
   const db: Db = {
@@ -157,6 +159,46 @@ export function createSupabaseDeps(
       if (error) fail('get_status', error);
       if (!data) return null;
       return { status: data.status, statusTokenHash: data.status_token_hash, rejectionCodes: data.rejection_codes ?? null };
+    },
+
+    async claimNotification(applicationId, opts): Promise<ClaimOutcome> {
+      const { data, error, status } = await sb.rpc('claim_admin_notification', {
+        p_application_id: applicationId,
+        p_lease_seconds: opts.leaseSeconds,
+        p_token_hash: opts.tokenHash ?? null,
+        p_ttl_hours: opts.ttlHours ?? null,
+        p_recover: opts.recover ?? false,
+        p_max_attempts: opts.maxAttempts ?? null,
+        p_retry_after_seconds: opts.retryAfterSeconds ?? null,
+      });
+      if (error) fail('claim_admin_notification', error, status);
+      const out = data as { claimed: boolean; attempt?: number; protocol?: string | null; reason?: string };
+      return out.claimed
+        ? { claimed: true, attempt: out.attempt ?? 1, protocol: out.protocol ?? null }
+        : { claimed: false, reason: out.reason ?? 'unknown' };
+    },
+
+    async completeNotification(applicationId, attempt, result) {
+      const { data, error, status } = await sb.rpc('complete_admin_notification', {
+        p_application_id: applicationId,
+        p_attempt: attempt,
+        p_ok: result.ok,
+        p_error: result.ok ? null : result.error,
+        p_provider_id: result.ok ? result.providerId ?? null : null,
+      });
+      if (error) fail('complete_admin_notification', error, status);
+      return data === true;
+    },
+
+    async listUnnotified(opts) {
+      const { data, error, status } = await sb.rpc('list_unnotified_applications', {
+        p_older_than_seconds: opts.olderThanSeconds,
+        p_retry_after_seconds: opts.retryAfterSeconds,
+        p_max_attempts: opts.maxAttempts,
+        p_limit: opts.limit,
+      });
+      if (error) fail('list_unnotified_applications', error, status);
+      return (data as string[] | null) ?? [];
     },
 
     async audit(event, applicationId, ip, userAgent, meta = {}) {

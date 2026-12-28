@@ -112,6 +112,24 @@ export function pgliteDb(pg: PGlite): Db {
         'select status, status_token_hash, rejection_codes from applications where id = $1', [id]);
       return r.rows[0] ? { status: r.rows[0].status, statusTokenHash: r.rows[0].status_token_hash, rejectionCodes: r.rows[0].rejection_codes } : null;
     },
+    async claimNotification(id, opts) {
+      const r = await pg.query<{ v: { claimed: boolean; attempt?: number; protocol?: string | null; reason?: string } }>(
+        'select claim_admin_notification($1, $2, $3, $4, $5, $6, $7) as v',
+        [id, opts.leaseSeconds, opts.tokenHash ?? null, opts.ttlHours ?? null, opts.recover ?? false, opts.maxAttempts ?? null,
+          opts.retryAfterSeconds ?? null]);
+      const v = r.rows[0]!.v;
+      return v.claimed ? { claimed: true, attempt: v.attempt ?? 1, protocol: v.protocol ?? null } : { claimed: false, reason: v.reason ?? 'unknown' };
+    },
+    async completeNotification(id, attempt, result) {
+      const r = await pg.query<{ v: boolean }>('select complete_admin_notification($1, $2, $3, $4, $5) as v',
+        [id, attempt, result.ok, result.ok ? null : result.error, result.ok ? result.providerId ?? null : null]);
+      return r.rows[0]!.v;
+    },
+    async listUnnotified(opts) {
+      const r = await pg.query<{ v: string[] }>('select list_unnotified_applications($1, $2, $3, $4) as v',
+        [opts.olderThanSeconds, opts.retryAfterSeconds, opts.maxAttempts, opts.limit]);
+      return r.rows[0]!.v;
+    },
     async audit(event, applicationId, ip, ua, meta = {}) {
       await pg.query('insert into audit_log (event, application_id, ip, user_agent, meta) values ($1, $2, $3, $4, $5::jsonb)',
         [event, applicationId, ip, ua, JSON.stringify(meta)]);

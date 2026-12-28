@@ -60,7 +60,7 @@ async function run(name, viewport) {
       window.__gumCalls.push(JSON.parse(JSON.stringify(c)));
       if (window.__gumMode === 'denied') throw new DOMException('negado', 'NotAllowedError');
       if (window.__gumMode === 'nocamera') throw new DOMException('sem câmera', 'NotFoundError');
-      const st = await real(c);
+      const st = await real(c).catch((e) => { (window.__gumErrors ||= []).push(`${e.name}: ${e.message}`); throw e; });
       window.__streams.push(st);
       return st;
     };
@@ -130,7 +130,14 @@ async function run(name, viewport) {
   };
   const streamsEnded = () => page.evaluate(() => window.__streams.length > 0 && window.__streams.every((st) => st.getTracks().every((t) => t.readyState === 'ended')));
   const streamsLive = () => page.evaluate(() => window.__streams.some((st) => st.getTracks().some((t) => t.readyState === 'live')));
-  const snapReady = () => page.waitForFunction(() => { const b = document.querySelector('[data-testid=camera-snap]'); return b && !b.disabled; }, { timeout: 15000 });
+  const snapReady = () => page.waitForFunction(() => { const b = document.querySelector('[data-testid=camera-snap]'); return b && !b.disabled; }, { timeout: 15000 }).catch(async (e) => {
+    // Só diagnóstico (a falha continua sendo falha): o que o diálogo mostrava e o erro que o navegador devolveu.
+    console.log('CÂMERA', JSON.stringify(await page.evaluate(() => ({
+      fase: document.querySelector('[data-testid=camera-problem]')?.dataset.phase ?? null,
+      botoes: [...document.querySelectorAll('[data-testid^=camera-]')].map((b) => b.dataset.testid), erros: window.__gumErrors ?? [],
+    }))));
+    throw e;
+  });
   /** Abre a câmera pelo botão, espera a prévia e tira a foto. */
   const openAndSnap = async (selector) => {
     await page.click(selector);
@@ -152,7 +159,9 @@ async function run(name, viewport) {
   await shot('00-welcome'); await noOverflow('boas-vindas');
   await page.click('a.btn');
   await page.waitForFunction(() => location.pathname === '/formulario/1');
-  check((await text()).includes('ETAPA 01 DE 08'), 'cabeçalho mostra "ETAPA 01 DE 08"');
+  // A URL muda antes de o React desenhar a etapa: espera o texto aparecer.
+  const header1 = await page.waitForFunction(() => document.body.innerText.includes('ETAPA 01 DE 08'), { timeout: 10000 }).then(() => true, () => false);
+  check(header1, 'cabeçalho mostra "ETAPA 01 DE 08"');
 
   // Não é possível pular etapas pela URL
   await page.goto(`${BASE}/formulario/5`, { waitUntil: 'networkidle0' });
@@ -229,6 +238,12 @@ async function run(name, viewport) {
     await openAndSnap(`[data-testid="${key}-btn"]`);
     await page.click('[data-testid=camera-confirm]');
     await page.waitForFunction(() => !document.querySelector('[data-testid=camera]'));
+    // O diálogo fecha antes de o cartão mostrar a foto (a URL blob: nasce num efeito do React e a imagem ainda é
+    // decodificada). Espera a imagem daquele cartão estar renderizada; devolve false se isso não acontecer.
+    return page.waitForFunction((k) => {
+      const img = document.querySelector(`article[aria-labelledby="${k}-t"] img.photo-img`);
+      return !!img && img.complete && img.naturalWidth > 0 && img.getBoundingClientRect().height > 0;
+    }, { timeout: 10000 }, key).then(() => true, () => false);
   };
   // permissão negada
   await page.evaluate(() => { window.__gumMode = 'denied'; });
@@ -246,11 +261,11 @@ async function run(name, viewport) {
   // volta ao normal: frente
   await page.evaluate(() => { window.__gumMode = 'ok'; });
   const before = await page.evaluate(() => window.__gumCalls.length);
-  await shoot('photoFront');
+  const frontShown = await shoot('photoFront');
   const faceCall = await page.evaluate((n) => window.__gumCalls[n], before);
   check(faceCall.video.facingMode.ideal === 'user', 'fotos do rosto: câmera frontal por padrão');
   check(await streamsEnded(), 'fotos do rosto: câmera desligada depois de confirmar');
-  check((await text()).includes('Fotografia adicionada') && (await page.$$('.photo-img')).length === 1, 'foto frontal confirmada aparece no cartão');
+  check(frontShown && (await text()).includes('Fotografia adicionada') && (await page.$$('.photo-img')).length === 1, 'foto frontal confirmada aparece no cartão');
   // sair da etapa com a câmera aberta desliga a câmera
   await page.click('[data-testid="photoLeft-btn"]');
   await snapReady();
@@ -261,11 +276,11 @@ async function run(name, viewport) {
   await next();
   await page.waitForFunction(() => location.pathname === '/formulario/4');
   check((await text()).includes('Fotografia adicionada'), 'voltar à etapa 4 mantém a foto já confirmada');
-  await shoot('photoLeft');
+  check(await shoot('photoLeft'), 'foto esquerda confirmada aparece renderizada no cartão');
   check((await text()).includes('Aguardando fotografia'), 'foto direita ainda aguardando');
   await next();
   check(path() === '/formulario/4', 'etapa 4 com 2 de 3 fotos não avança');
-  await shoot('photoRight');
+  check(await shoot('photoRight'), 'foto direita confirmada aparece renderizada no cartão');
   await shot('04-fotos'); await noOverflow('etapa 4');
   await next();
   await page.waitForFunction(() => location.pathname === '/formulario/5');

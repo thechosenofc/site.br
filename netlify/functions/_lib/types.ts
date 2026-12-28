@@ -51,6 +51,32 @@ export interface PhoneDuplicates {
   previous: Array<{ submittedAt: string | null; status: ApplicationStatus; decidedAt: string | null }>;
 }
 
+/** Resultado da reivindicação (lease) da notificação de uma candidatura. */
+export type ClaimOutcome =
+  | { claimed: true; attempt: number; protocol: string | null }
+  | { claimed: false; reason: string };
+
+export type NotificationResult = { ok: true; providerId?: string | null } | { ok: false; error: string };
+
+export interface ClaimOptions {
+  leaseSeconds: number;
+  /** Recuperação: cria um token de revisão NOVO (só o hash) na mesma transação da reivindicação. */
+  tokenHash?: string;
+  ttlHours?: number;
+  /** Recuperação automática: respeita o corte recover_since e o limite de tentativas. */
+  recover?: boolean;
+  maxAttempts?: number;
+  /** Recuperação: intervalo mínimo desde a última tentativa. */
+  retryAfterSeconds?: number;
+}
+
+export interface ListUnnotifiedOptions {
+  olderThanSeconds: number;
+  retryAfterSeconds: number;
+  maxAttempts: number;
+  limit: number;
+}
+
 export type FinalizeResult = 'ok' | 'already_finalized' | 'files_missing' | 'not_found';
 
 export interface FinalizeOutcome {
@@ -75,6 +101,12 @@ export interface Db {
   /** Conta outras solicitações já ENVIADAS com o mesmo telefone. Só sinaliza: nunca bloqueia. */
   countPhoneDuplicates(phone: string, excludeApplicationId: string): Promise<PhoneDuplicates>;
   getStatusInfo(applicationId: string): Promise<StatusInfo | null>;
+  /** Reivindica (lease atômico) a notificação ao administrador. Nunca cria e-mail: só decide quem pode enviar. */
+  claimNotification(applicationId: string, opts: ClaimOptions): Promise<ClaimOutcome>;
+  /** Registra o resultado do envio (enviado/falhou). */
+  completeNotification(applicationId: string, attempt: number, result: NotificationResult): Promise<boolean>;
+  /** Ids das candidaturas pendentes de notificação (recuperação automática; só as posteriores ao corte). */
+  listUnnotified(opts: ListUnnotifiedOptions): Promise<string[]>;
   audit(event: string, applicationId: string | null, ip: string | null, userAgent: string | null, meta?: Record<string, unknown>): Promise<void>;
 }
 

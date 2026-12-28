@@ -1,4 +1,5 @@
 import type { Env } from './env';
+import { errorCode } from './errors';
 
 /**
  * Notificação administrativa (Etapa 4).
@@ -16,9 +17,14 @@ export interface SubmittedEvent {
   reviewToken: string;
   /** Protocolo sequencial (0001-2026). Identifica a candidatura no assunto e no corpo. */
   protocol?: string | null;
+  /** Número da tentativa (1, 2, ...): entra na chave de idempotência. */
+  attempt?: number;
 }
 
-export type NotifyFn = (event: SubmittedEvent) => Promise<void>;
+export type NotifyResult = { ok: true; id?: string | null } | { ok: false; error: string };
+
+/** Pode devolver o resultado; um retorno vazio (void) é tratado como "enviado" (compatível com notificadores simples). */
+export type NotifyFn = (event: SubmittedEvent) => Promise<NotifyResult | void>;
 
 const RESEND_URL = 'https://api.resend.com/emails';
 const TIMEOUT_MS = 10_000;
@@ -49,13 +55,14 @@ export function buildEmail(link: string, protocol?: string | null): { subject: s
 
 /**
  * Cria o notificador de produção. Nunca lança: a candidatura já foi concluída e uma falha de e-mail
- * não pode derrubar a resposta ao candidato. Os logs trazem só o motivo, nunca chaves, links ou dados pessoais.
+ * não pode derrubar a resposta ao candidato. Devolve o resultado (com um CÓDIGO de erro, nunca texto livre)
+ * para que o fluxo de entrega o registre no banco. Os logs trazem só o motivo, nunca chaves, links ou dados pessoais.
  */
-export function createNotifier(env: Env, fetchFn: typeof fetch = fetch): NotifyFn {
-  return async ({ applicationId, reviewToken, protocol }) => {
+export function createNotifier(env: Env, fetchFn: typeof fetch = fetch): (event: SubmittedEvent) => Promise<NotifyResult> {
+  return async ({ applicationId, reviewToken, protocol, attempt }) => {
     if (!env.RESEND_API_KEY || env.ADMIN_MAILBOX.length === 0) {
       console.warn('[notify] e-mail não enviado: RESEND_API_KEY ou ADMIN_MAILBOX não configurado');
-      return;
+      return { ok: false, error: 'not_configured' };
     }
     try {
       const mail = buildEmail(reviewLink(env.SITE_URL, reviewToken), protocol);
@@ -64,15 +71,26 @@ export function createNotifier(env: Env, fetchFn: typeof fetch = fetch): NotifyF
         headers: {
           Authorization: `Bearer ${env.RESEND_API_KEY}`,
           'Content-Type': 'application/json',
-          // Evita e-mail duplicado se houver nova tentativa para a mesma candidatura.
-          'Idempotency-Key': `application-submitted/${applicationId}`,
+          // Evita e-mail duplicado se a MESMA tentativa for repetida (o conteúdo é idêntico). Uma nova tentativa
+          // usa um token novo e, por isso, uma chave nova: entrega "ao menos uma vez".
+          'Idempotency-Key': `application-notification/${applicationId}/${attempt ?? 1}`,
         },
         body: JSON.stringify({ from: env.RESEND_FROM, to: env.ADMIN_MAILBOX, ...mail }),
         signal: AbortSignal.timeout(TIMEOUT_MS),
       });
-      if (!res.ok) console.error(`[notify] Resend recusou o envio (HTTP ${res.status})`);
+      if (!res.ok) {
+        console.error(`[notify] Resend recusou o envio: code=http_${res.status}`);
+        return { ok: false, error: `http_${res.status}` };
+      }
+      let id: string | null = null;
+      try { id = ((await res.json()) as { id?: unknown }).id as string | null ?? null; } catch { /* corpo opcional */ }
+      return { ok: true, id: typeof id === 'string' ? id.slice(0, 100) : null };
     } catch (err) {
-      console.error('[notify] falha ao enviar e-mail:', err instanceof Error ? err.name : 'desconhecido');
+      const name = err instanceof Error ? err.name : 'desconhecido';
+      const error = name === 'TimeoutError' || name === 'AbortError' ? 'timeout' : 'network';
+      // cause: código de rede do Node (ENOTFOUND, ECONNRESET...) ou o tipo do erro.
+      console.error(`[notify] falha ao enviar e-mail: code=${error} cause=${errorCode(err)}`);
+      return { ok: false, error };
     }
   };
 }

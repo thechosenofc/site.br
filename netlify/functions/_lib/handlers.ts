@@ -5,7 +5,7 @@ import { applicationCode } from '../../../shared/code';
 import { describePhone } from '../../../shared/phone';
 import { sniffMime } from '../../../shared/sniff';
 import { assertAllowedOrigin, clientIp, HttpError, ipKey, json, readJson } from './http';
-import { createNotifier } from './notify';
+import { deliverNotification, recoverPendingNotifications, REVIEW_LINK_TTL_HOURS } from './delivery';
 import { createTurnstileVerifier } from './turnstile';
 import { generateToken, hashesEqual, hashToken, isWellFormedToken, pinMatches } from './tokens';
 import type { Deps } from './types';
@@ -33,13 +33,6 @@ const reviewDecideSchema = reviewOpenSchema.extend({
 });
 
 const SIGNED_VIEW_SECONDS = 300;
-
-/**
- * O link de revisão NÃO expira com o tempo (segurança: token de 256 bits + PIN + bloqueio por tentativas;
- * depois da primeira decisão o link só informa o resultado). O banco ainda exige um prazo ao criar o link,
- * então gravamos um tão distante (~100 anos) que, na prática, nunca é atingido.
- */
-const REVIEW_LINK_TTL_HOURS = 24 * 365 * 100;
 
 type Ctx = { ip?: string } | undefined;
 
@@ -138,6 +131,9 @@ export function createHandlers(getDeps: () => Deps) {
           throw new HttpError(404, 'not_found');
         }
         if (info.status !== 'pending_upload') {
+          // Retry depois de uma resposta perdida: a candidatura já foi finalizada, mas o e-mail pode nunca ter saído.
+          // Garante a notificação (no-op se já foi enviada ou se alguém está enviando); a resposta não muda.
+          if (info.status === 'pending_review') await deliverNotification(d, { mode: 'recover', applicationId });
           return json(200, { status: info.status, alreadySubmitted: true });
         }
 
@@ -177,7 +173,7 @@ export function createHandlers(getDeps: () => Deps) {
         if (result.result === 'not_found') throw new HttpError(404, 'not_found');
         if (result.result === 'already_finalized') return json(200, { status: 'pending_review', alreadySubmitted: true });
 
-        await (d.notify ?? createNotifier(d.env))({ applicationId, reviewToken, protocol: result.protocol });
+        await deliverNotification(d, { mode: 'first', applicationId, reviewToken, protocol: result.protocol });
         return json(200, { status: 'pending_review' });
       },
     );
@@ -293,5 +289,8 @@ export function createHandlers(getDeps: () => Deps) {
       },
     );
 
-  return { create, finalize, reviewOpen, reviewDecide, status };
+  /** Rotina agendada de recuperação das notificações (ver delivery.ts). */
+  const recoverNotifications = () => recoverPendingNotifications(deps());
+
+  return { create, finalize, reviewOpen, reviewDecide, status, recoverNotifications };
 }
